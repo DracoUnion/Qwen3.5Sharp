@@ -18,5 +18,6 @@
     <ProjectReference Include="..\..\src\Qwen35Sharp.Model\Qwen35Sharp.Model.csproj" />
     <ProjectReference Include="..\..\src\Qwen35Sharp.Kernels\Qwen35Sharp.Kernels.csproj" />
     <ProjectReference Include="..\..\src\Qwen35Sharp.Gguf\Qwen35Sharp.Gguf.csproj" />
+    <ProjectReference Include="..\..\src\Qwen35Sharp.Ggml\Qwen35Sharp.Ggml.csproj" />
   </ItemGroup>
 </Project>

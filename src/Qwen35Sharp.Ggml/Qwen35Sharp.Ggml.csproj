@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>From-scratch GGML CPU compute runtime (ggml-cpu) integrated from gglm-sharp: tensor graph, ops, and AVX2/FMA + scalar kernels.</Description>
+  </PropertyGroup>
+</Project>
