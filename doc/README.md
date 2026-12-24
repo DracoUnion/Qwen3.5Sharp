@@ -44,6 +44,7 @@ graph LR
 | [10-testing.md](10-testing.md) | 测试策略与各测试用例说明 |
 | [11-performance.md](11-performance.md) | 性能剖析钩子、诊断环境变量、内存与线程策略 |
 | [12-limitations.md](12-limitations.md) | 未实现的功能、已知限制与未来工作 |
+| [13-ggml-quant-kernels.md](13-ggml-quant-kernels.md) | `Qwen35Sharp.Ggml` 的 GGUF 量化/反量化内核清单（26 类型 × 双方向、IQ 码本子系统、`GgmlTypeTraits` 分发表） |
 
 ## 快速要点
 
