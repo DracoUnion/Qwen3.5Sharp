@@ -1060,28 +1060,711 @@ public static unsafe class GgmlQuant
 
     // ---- IQ (importance-quantized) types --------------------------------------
 
-    /// <summary>IQ2_XXS: ~2 bpw, super-block 256.</summary>
-    public static void IQ2_XXS(float* x, byte* y, long k)
+    // ggml GROUP_MAX_EPS thresholds (a group is "all zero" below these).
+    private const float GroupMaxEps      = 1e-15f;
+    private const float GroupMaxEpsIq1M  = 1e-7f;
+    private const float GroupMaxEpsIq1S  = 1e-12f;
+    private const float GroupMaxEpsIq3Xxs = 1e-8f;
+    private const float GroupMaxEpsIq2S  = 1e-8f;
+
+    private const int Iq2XxsBsz = 66, Iq2XsBsz = 74, Iq2SBsz = 82,
+                     Iq3XxsBsz = 98, Iq3SBsz = 110, Iq1SBsz = 50, Iq1MBsz = 56;
+
+    // Uniform importance matrix: the 3-arg forms of the grid quantizers that need an importance
+    // matrix default to all-ones so the kernel is always usable (the C reference requires one).
+    private static float[] UniformWeights(int n)
     {
-        throw new NotImplementedException("IQ2_XXS quantization not yet fully ported");
+        var a = new float[n];
+        Array.Fill(a, 1.0f);
+        return a;
+    }
+
+    private static bool MemoryEqual<T>(T[] a, T[] b, int n)
+    {
+        for (int i = 0; i < n; i++) if (!EqualityComparer<T>.Default.Equals(a[i], b[i])) return false;
+        return true;
+    }
+
+    // ggml make_qp_quants: pick a scale + quantizer levels minimizing weighted MSE, with a few
+    // scale refinement passes and a coordinate-descent refinement. xval/L/weight are length n.
+    private static float MakeQpQuants(int n, int nmax, float[] x, sbyte[] L, float[] w)
+    {
+        float max = 0f;
+        for (int i = 0; i < n; i++) if (x[i] > max) max = x[i];
+        if (max < GroupMaxEps) { Array.Fill(L, (sbyte)0); return 0f; }
+        float iscale = nmax / max;
+        for (int i = 0; i < n; i++) L[i] = (sbyte)NearestInt(iscale * x[i]);
+        float scale = 1f / iscale;
+        float bestMse = 0f;
+        for (int i = 0; i < n; i++) { float diff = x[i] - scale * L[i]; bestMse += w[i] * diff * diff; }
+        for (int ist = -4; ist <= 4; ist++)
+        {
+            if (ist == 0) continue;
+            float iscaleIs = (0.1f * ist + nmax) / max;
+            float scaleIs = 1f / iscaleIs;
+            float mse = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                int l = NearestInt(iscaleIs * x[i]); l = Math.Min(nmax, l);
+                float diff = x[i] - scaleIs * l;
+                mse += w[i] * diff * diff;
+            }
+            if (mse < bestMse) { bestMse = mse; iscale = iscaleIs; }
+        }
+        float sumlx = 0f, suml2 = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            int l = NearestInt(iscale * x[i]); l = Math.Min(nmax, l);
+            L[i] = (sbyte)l;
+            sumlx += w[i] * x[i] * l;
+            suml2 += w[i] * l * l;
+        }
+        for (int itry = 0; itry < 5; itry++)
+        {
+            int nChanged = 0;
+            for (int i = 0; i < n; i++)
+            {
+                float wi = w[i];
+                float slx = sumlx - wi * x[i] * L[i];
+                float sl2 = suml2 - wi * L[i] * L[i];
+                if (slx > 0f && sl2 > 0f)
+                {
+                    int newL = NearestInt(x[i] * sl2 / slx); newL = Math.Min(nmax, newL);
+                    if (newL != L[i])
+                    {
+                        slx += wi * x[i] * newL;
+                        sl2 += wi * newL * newL;
+                        if (slx * slx * suml2 > sumlx * sumlx * sl2)
+                        {
+                            L[i] = (sbyte)newL; sumlx = slx; suml2 = sl2; nChanged++;
+                        }
+                    }
+                }
+            }
+            if (nChanged == 0) break;
+        }
+        return suml2 > 0f ? sumlx / suml2 : 0f;
+    }
+
+    /// <summary>IQ2_XXS: ~2 bpw, super-block 256. Needs an importance matrix; the 3-arg form
+    /// falls back to uniform weights.</summary>
+    public static void IQ2_XXS(float* x, byte* y, long k) => Iq2XxsImpl(x, y, k, null);
+
+    /// <summary>IQ2_XXS with an explicit importance matrix (one float per element).</summary>
+    public static void IQ2_XXS(float* x, byte* y, long k, float* quantWeights) => Iq2XxsImpl(x, y, k, quantWeights);
+
+    private static void Iq2XxsImpl(float* x, byte* y, long k, float* quantWeights)
+    {
+        const int QK = 256, kMaxQ = 3;
+        var g = GgmlIqCodebooks.IQ2XXS;
+        int n = (int)k;
+        float[] qw = quantWeights is null ? UniformWeights(n) : ToArray(quantWeights, n);
+        int nb = n / QK;
+
+        var scales = new float[QK / 32];
+        var weight = new float[32];
+        var waux = new float[32];
+        var xval = new float[32];
+        sbyte[] L = new sbyte[32];
+        sbyte[] Laux = new sbyte[32];
+        sbyte[] LauxPrev = new sbyte[32];
+
+        for (int ibl = 0; ibl < nb; ibl++)
+        {
+            byte* b = y + (long)ibl * Iq2XxsBsz;
+            var q2 = new uint[16];
+            float maxScale = 0f;
+            float* xbl = x + ibl * QK;
+            float sumx2 = 0f;
+            for (int i = 0; i < QK; i++) sumx2 += xbl[i] * xbl[i];
+            float sigma2 = sumx2 / QK;
+
+            for (int ib = 0; ib < QK / 32; ib++)
+            {
+                float* xb = xbl + 32 * ib;
+                for (int i = 0; i < 32; i++) weight[i] = qw[ibl * QK + 32 * ib + i] * MathF.Sqrt(sigma2 + xb[i] * xb[i]);
+                for (int i = 0; i < 32; i++) waux[i] = MathF.Sqrt(weight[i]);
+                var blockSigns = new byte[4];
+                for (int kk = 0; kk < 4; kk++)
+                {
+                    int nflip = 0; byte s = 0;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        if (xb[8 * kk + i] >= 0f) xval[8 * kk + i] = xb[8 * kk + i];
+                        else { xval[8 * kk + i] = -xb[8 * kk + i]; nflip++; s |= (byte)(1 << i); }
+                    }
+                    if (nflip % 2 != 0)
+                    {
+                        int imin = 0;
+                        float min = weight[8 * kk + imin] * xb[8 * kk + imin] * xb[8 * kk + imin];
+                        for (int i = 1; i < 8; i++)
+                        {
+                            float ax = weight[8 * kk + i] * xb[8 * kk + i] * xb[8 * kk + i];
+                            if (ax < min) { min = ax; imin = i; }
+                        }
+                        xval[8 * kk + imin] = -xval[8 * kk + imin];
+                        s ^= (byte)(1 << imin);
+                    }
+                    blockSigns[kk] = (byte)(s & 127);
+                }
+                float max = xval[0];
+                for (int i = 1; i < 32; i++) if (xval[i] > max) max = xval[i];
+                if (max < GroupMaxEps) { scales[ib] = 0f; Array.Fill(L, (sbyte)0); continue; }
+
+                float scale = MakeQpQuants(32, kMaxQ + 1, xval, L, weight);
+                float effMax = scale * kMaxQ;
+                if (effMax <= 0f) { scales[ib] = 0f; Array.Fill(L, (sbyte)0); continue; }
+
+                float best = 0f;
+                for (int ist = -6; ist <= 6; ist++)
+                {
+                    float id = (2 * kMaxQ - 1 + ist * 0.1f) / effMax;
+                    float thisScale = 1f / id;
+                    for (int kk = 0; kk < 4; kk++)
+                    {
+                        for (int i = 0; i < 8; i++)
+                            Laux[8 * kk + i] = (sbyte)Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[8 * kk + i] - 1f))));
+                        uint u = 0;
+                        for (int i = 0; i < 8; i++) u |= (uint)Laux[8 * kk + i] << (2 * i);
+                        if (g.Map[(int)u] < 0)
+                            GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 8 * kk, thisScale, Laux);
+                    }
+                    if (ist > -6 && MemoryEqual(Laux, LauxPrev, 32)) continue;
+                    Array.Copy(Laux, LauxPrev, 32);
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < 32; i++)
+                    {
+                        float w = weight[i], q = 2 * Laux[i] + 1;
+                        sumqx += w * xval[i] * q;
+                        sumq2 += w * q * q;
+                    }
+                    if (sumq2 > 0f && sumqx * sumqx > best * sumq2)
+                    {
+                        scale = sumqx / sumq2; best = scale * sumqx;
+                        Array.Copy(Laux, L, 32);
+                    }
+                }
+
+                if (scale > 0f)
+                {
+                    float id = 1f / scale;
+                    for (int kk = 0; kk < 4; kk++)
+                    {
+                        uint u = 0;
+                        for (int i = 0; i < 8; i++)
+                            u |= (uint)Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[8 * kk + i] - 1f)))) << (2 * i);
+                        int mi = g.Map[(int)u];
+                        int gridIndex = mi >= 0 ? mi : GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 8 * kk, scale, L);
+                        for (int i = 0; i < 8; i++) L[8 * kk + i] = (sbyte)((g.Levels[gridIndex * g.Dim + i] - 1) / 2);
+                    }
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < 32; i++)
+                    {
+                        float w = weight[i], q = 2 * L[i] + 1;
+                        sumqx += w * xval[i] * q;
+                        sumq2 += w * q * q;
+                    }
+                    if (sumq2 > 0f) scale = sumqx / sumq2;
+                }
+                if (scale < 0f)
+                {
+                    scale = -scale;
+                    for (int kk = 0; kk < 4; kk++) blockSigns[kk] = (byte)(~blockSigns[kk] & 127);
+                }
+                for (int kk = 0; kk < 4; kk++)
+                {
+                    uint u = 0;
+                    for (int i = 0; i < 8; i++) u |= (uint)L[8 * kk + i] << (2 * i);
+                    int gridIndex = g.Map[(int)u];
+                    q2[2 * ib] |= (uint)gridIndex << (8 * kk);
+                    q2[2 * ib + 1] |= (uint)blockSigns[kk] << (7 * kk);
+                }
+                scales[ib] = scale;
+                if (scale > maxScale) maxScale = scale;
+            }
+
+            *(ushort*)b = 0; // d
+            if (maxScale > 0f)
+            {
+                float d = maxScale / 31f;
+                *(ushort*)b = GgmlMath.F32ToF16(d);
+                float id = 1f / d;
+                for (int ib = 0; ib < QK / 32; ib++)
+                {
+                    int l = NearestInt(0.5f * (id * scales[ib] - 1f));
+                    l = Math.Max(0, Math.Min(15, l));
+                    q2[2 * ib + 1] |= (uint)l << 28;
+                }
+            }
+            for (int j = 0; j < 16; j++) *(uint*)(b + 2 + 4 * j) = q2[j];
+        }
+    }
+
+    private static float[] ToArray(float* p, int n)
+    {
+        var a = new float[n];
+        for (int i = 0; i < n; i++) a[i] = p[i];
+        return a;
     }
 
     /// <summary>IQ2_XS: ~2.3 bpw, super-block 256.</summary>
-    public static void IQ2_XS(float* x, byte* y, long k)
+    public static void IQ2_XS(float* x, byte* y, long k) => Iq2XsImpl(x, y, k, null);
+
+    /// <summary>IQ2_XS with an explicit importance matrix.</summary>
+    public static void IQ2_XS(float* x, byte* y, long k, float* quantWeights) => Iq2XsImpl(x, y, k, quantWeights);
+
+    private static void Iq2XsImpl(float* x, byte* y, long k, float* quantWeights)
     {
-        throw new NotImplementedException("IQ2_XS quantization not yet fully ported");
+        const int QK = 256, kMaxQ = 3;
+        var g = GgmlIqCodebooks.IQ2XS;
+        int n = (int)k;
+        float[] qw = quantWeights is null ? UniformWeights(n) : ToArray(quantWeights, n);
+        int nb = n / QK;
+
+        var scales = new float[QK / 16];
+        var weight = new float[16];
+        var waux = new float[16];
+        var xval = new float[16];
+        sbyte[] L = new sbyte[16];
+        sbyte[] Laux = new sbyte[16];
+        sbyte[] LauxPrev = new sbyte[16];
+        bool[] isOnGrid = new bool[2];
+        bool[] isOnGridAux = new bool[2];
+        bool[] isOnGridPrev = new bool[2];
+
+        for (int ibl = 0; ibl < nb; ibl++)
+        {
+            byte* b = y + (long)ibl * Iq2XsBsz;
+            var q2 = new ushort[32];
+            var scalesOut = new byte[8];
+            float maxScale = 0f;
+            float* xbl = x + ibl * QK;
+            float sumx2 = 0f;
+            for (int i = 0; i < QK; i++) sumx2 += xbl[i] * xbl[i];
+            float sigma2 = sumx2 / QK;
+
+            for (int ib = 0; ib < QK / 16; ib++)
+            {
+                float* xb = xbl + 16 * ib;
+                for (int i = 0; i < 16; i++) weight[i] = qw[ibl * QK + 16 * ib + i] * MathF.Sqrt(sigma2 + xb[i] * xb[i]);
+                for (int i = 0; i < 16; i++) waux[i] = MathF.Sqrt(weight[i]);
+                var blockSigns = new byte[2];
+                for (int kk = 0; kk < 2; kk++)
+                {
+                    int nflip = 0; byte s = 0;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        if (xb[8 * kk + i] >= 0f) xval[8 * kk + i] = xb[8 * kk + i];
+                        else { xval[8 * kk + i] = -xb[8 * kk + i]; nflip++; s |= (byte)(1 << i); }
+                    }
+                    if (nflip % 2 != 0)
+                    {
+                        int imin = 0;
+                        float min = weight[8 * kk + imin] * xb[8 * kk + imin] * xb[8 * kk + imin];
+                        for (int i = 1; i < 8; i++)
+                        {
+                            float ax = weight[8 * kk + i] * xb[8 * kk + i] * xb[8 * kk + i];
+                            if (ax < min) { min = ax; imin = i; }
+                        }
+                        xval[8 * kk + imin] = -xval[8 * kk + imin];
+                        s ^= (byte)(1 << imin);
+                    }
+                    blockSigns[kk] = (byte)(s & 127);
+                }
+                float max = xval[0];
+                for (int i = 1; i < 16; i++) if (xval[i] > max) max = xval[i];
+                Array.Fill(L, (sbyte)0);
+                if (max < GroupMaxEps) { scales[ib] = 0f; continue; }
+
+                float best = 0f;
+                float scale = max / (2 * kMaxQ - 1);
+                isOnGrid[0] = isOnGrid[1] = true;
+                for (int ist = -9; ist <= 9; ist++)
+                {
+                    float id = (2 * kMaxQ - 1 + ist * 0.1f) / max;
+                    float thisScale = 1f / id;
+                    for (int kk = 0; kk < 2; kk++)
+                    {
+                        for (int i = 0; i < 8; i++)
+                            Laux[8 * kk + i] = (sbyte)Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[8 * kk + i] - 1f))));
+                        uint u = 0;
+                        for (int i = 0; i < 8; i++) u |= (uint)Laux[8 * kk + i] << (2 * i);
+                        int mi = g.Map[(int)u];
+                        isOnGridAux[kk] = mi >= 0;
+                        if (mi < 0)
+                            GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 8 * kk, thisScale, Laux);
+                    }
+                    if (ist > -9 && MemoryEqual(Laux, LauxPrev, 16)
+                        && isOnGridAux[0] == isOnGridPrev[0] && isOnGridAux[1] == isOnGridPrev[1]) continue;
+                    Array.Copy(Laux, LauxPrev, 16);
+                    isOnGridPrev[0] = isOnGridAux[0]; isOnGridPrev[1] = isOnGridAux[1];
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < 16; i++)
+                    {
+                        float w = weight[i], q = 2 * Laux[i] + 1;
+                        sumqx += w * xval[i] * q;
+                        sumq2 += w * q * q;
+                    }
+                    if (sumq2 > 0f && sumqx * sumqx > best * sumq2)
+                    {
+                        scale = sumqx / sumq2; best = scale * sumqx;
+                        Array.Copy(Laux, L, 16);
+                        isOnGrid[0] = isOnGridAux[0]; isOnGrid[1] = isOnGridAux[1];
+                    }
+                }
+                int nNotOnGrid = 0;
+                for (int kk = 0; kk < 2; kk++) if (!isOnGrid[kk]) nNotOnGrid++;
+                if (nNotOnGrid > 0 && scale > 0f)
+                {
+                    float id = 1f / scale;
+                    for (int kk = 0; kk < 2; kk++)
+                    {
+                        if (isOnGrid[kk]) continue;
+                        uint u = 0;
+                        for (int i = 0; i < 8; i++)
+                        {
+                            int l = Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[8 * kk + i] - 1f))));
+                            u |= (uint)l << (2 * i);
+                            L[8 * kk + i] = (sbyte)l;
+                        }
+                        int mi = g.Map[(int)u];
+                        if (mi < 0)
+                            GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 8 * kk, scale, L);
+                    }
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < 16; i++)
+                    {
+                        float w = weight[i], q = 2 * L[i] + 1;
+                        sumqx += w * xval[i] * q;
+                        sumq2 += w * q * q;
+                    }
+                    if (sumq2 > 0f) scale = sumqx / sumq2;
+                }
+                if (scale < 0f)
+                {
+                    scale = -scale;
+                    for (int kk = 0; kk < 2; kk++) blockSigns[kk] = (byte)(~blockSigns[kk] & 127);
+                }
+                for (int kk = 0; kk < 2; kk++)
+                {
+                    uint u = 0;
+                    for (int i = 0; i < 8; i++) u |= (uint)L[8 * kk + i] << (2 * i);
+                    int gridIndex = g.Map[(int)u];
+                    q2[2 * ib + kk] = (ushort)(gridIndex | (blockSigns[kk] << 9));
+                }
+                scales[ib] = scale;
+                if (scale > maxScale) maxScale = scale;
+            }
+
+            *(ushort*)b = 0;
+            if (maxScale > 0f)
+            {
+                float d = maxScale / 31f;
+                *(ushort*)b = GgmlMath.F32ToF16(d);
+                float id = 1f / d;
+                for (int ib = 0; ib < QK / 16; ib++)
+                {
+                    int l = NearestInt(0.5f * (id * scales[ib] - 1f));
+                    l = Math.Max(0, Math.Min(15, l));
+                    if (ib % 2 == 0) scalesOut[ib / 2] = (byte)l;
+                    else scalesOut[ib / 2] |= (byte)(l << 4);
+                }
+            }
+            for (int j = 0; j < 32; j++) *(ushort*)(b + 2 + 2 * j) = q2[j];
+            for (int j = 0; j < 8; j++) b[66 + j] = scalesOut[j];
+        }
     }
 
     /// <summary>IQ3_XXS: ~3 bpw, super-block 256.</summary>
+    /// <summary>IQ3_XXS: ~3 bpw, super-block 256. Uses squared-magnitude weights (the C _ref
+    /// path passes no importance matrix).</summary>
     public static void IQ3_XXS(float* x, byte* y, long k)
     {
-        throw new NotImplementedException("IQ3_XXS quantization not yet fully ported");
+        const int QK = 256, kMaxQ = 8;
+        var g = GgmlIqCodebooks.IQ3XXS;
+        int nb = (int)(k / QK);
+
+        var scales = new float[QK / 32];
+        var weight = new float[32];
+        var waux = new float[32];
+        var xval = new float[32];
+        sbyte[] L = new sbyte[32];
+        sbyte[] Laux = new sbyte[32];
+        var isOnGrid = new bool[8];
+        var isOnGridAux = new bool[8];
+
+        for (int ibl = 0; ibl < nb; ibl++)
+        {
+            byte* b = y + (long)ibl * Iq3XxsBsz;
+            var q3 = new byte[64];
+            var sss = new uint[8];
+            var blockSigns = new byte[4];
+            float maxScale = 0f;
+            float* xbl = x + ibl * QK;
+            float sumx2 = 0f;
+            for (int i = 0; i < QK; i++) sumx2 += xbl[i] * xbl[i];
+            float sigma2 = 2f * sumx2 / QK;
+
+            for (int ib = 0; ib < QK / 32; ib++)
+            {
+                float* xb = xbl + 32 * ib;
+                for (int i = 0; i < 32; i++) weight[i] = xb[i] * xb[i];
+                for (int i = 0; i < 32; i++) waux[i] = MathF.Sqrt(weight[i]);
+                for (int kk = 0; kk < 4; kk++)
+                {
+                    int nflip = 0; byte s = 0;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        if (xb[8 * kk + i] >= 0f) xval[8 * kk + i] = xb[8 * kk + i];
+                        else { xval[8 * kk + i] = -xb[8 * kk + i]; nflip++; s |= (byte)(1 << i); }
+                    }
+                    if (nflip % 2 != 0)
+                    {
+                        int imin = 0;
+                        float min = weight[8 * kk + imin] * xb[8 * kk + imin] * xb[8 * kk + imin];
+                        for (int i = 1; i < 8; i++)
+                        {
+                            float ax = weight[8 * kk + i] * xb[8 * kk + i] * xb[8 * kk + i];
+                            if (ax < min) { min = ax; imin = i; }
+                        }
+                        xval[8 * kk + imin] = -xval[8 * kk + imin];
+                        s ^= (byte)(1 << imin);
+                    }
+                    blockSigns[kk] = (byte)(s & 127);
+                }
+                float max = xval[0];
+                for (int i = 1; i < 32; i++) if (xval[i] > max) max = xval[i];
+                Array.Fill(L, (sbyte)0);
+                if (max < GroupMaxEpsIq3Xxs) { scales[ib] = 0f; continue; }
+
+                float best = 0f;
+                float scale = max / (2 * kMaxQ - 1);
+                for (int kk = 0; kk < 8; kk++) isOnGrid[kk] = true;
+                for (int ist = -15; ist <= 15; ist++)
+                {
+                    float id = (2 * kMaxQ - 1 + ist * 0.2f) / max;
+                    float thisScale = 1f / id;
+                    for (int kk = 0; kk < 8; kk++)
+                    {
+                        for (int i = 0; i < 4; i++)
+                            Laux[4 * kk + i] = (sbyte)Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[4 * kk + i] - 1f))));
+                        uint u = 0;
+                        for (int i = 0; i < 4; i++) u |= (uint)Laux[4 * kk + i] << (3 * i);
+                        int mi = g.Map[(int)u];
+                        isOnGridAux[kk] = mi >= 0;
+                        if (mi < 0)
+                            GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 4 * kk, thisScale, Laux);
+                    }
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < 32; i++) { float w = weight[i], q = 2 * Laux[i] + 1; sumqx += w * xval[i] * q; sumq2 += w * q * q; }
+                    if (sumq2 > 0f && sumqx * sumqx > best * sumq2)
+                    {
+                        scale = sumqx / sumq2; best = scale * sumqx;
+                        Array.Copy(Laux, L, 32);
+                        for (int kk = 0; kk < 8; kk++) isOnGrid[kk] = isOnGridAux[kk];
+                    }
+                }
+                int nNotOnGrid = 0;
+                for (int kk = 0; kk < 8; kk++) if (!isOnGrid[kk]) nNotOnGrid++;
+                if (nNotOnGrid > 0 && scale > 0f)
+                {
+                    float id = 1f / scale;
+                    for (int kk = 0; kk < 8; kk++)
+                    {
+                        if (isOnGrid[kk]) continue;
+                        uint u = 0;
+                        for (int i = 0; i < 4; i++)
+                            u |= (uint)Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[4 * kk + i] - 1f)))) << (3 * i);
+                        int mi = g.Map[(int)u];
+                        int gridIndex = mi >= 0 ? mi : GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 4 * kk, scale, L);
+                        for (int i = 0; i < 4; i++) L[4 * kk + i] = (sbyte)((g.Levels[gridIndex * g.Dim + i] - 1) / 2);
+                    }
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < 32; i++) { float w = weight[i], q = 2 * L[i] + 1; sumqx += w * xval[i] * q; sumq2 += w * q * q; }
+                    if (sumq2 > 0f) scale = sumqx / sumq2;
+                }
+                if (scale < 0f)
+                {
+                    scale = -scale;
+                    for (int kk = 0; kk < 4; kk++) blockSigns[kk] = (byte)(~blockSigns[kk] & 127);
+                }
+                for (int kk = 0; kk < 8; kk++)
+                {
+                    uint u = 0;
+                    for (int i = 0; i < 4; i++) u |= (uint)L[4 * kk + i] << (3 * i);
+                    q3[8 * ib + kk] = (byte)g.Map[(int)u]; // grid 256 → fits in a byte
+                }
+                sss[ib] = (uint)blockSigns[0] | (uint)blockSigns[1] << 7 | (uint)blockSigns[2] << 14 | (uint)blockSigns[3] << 21;
+                scales[ib] = scale;
+                if (scale > maxScale) maxScale = scale;
+            }
+
+            *(ushort*)b = 0;
+            if (maxScale > 0f)
+            {
+                float d = maxScale / 31f;
+                *(ushort*)b = GgmlMath.F32ToF16(d * 1.0125f); // fudge factor, as in the reference
+                float id = 1f / d;
+                for (int ib = 0; ib < QK / 32; ib++)
+                {
+                    int l = NearestInt(0.5f * (id * scales[ib] - 1f));
+                    l = Math.Max(0, Math.Min(15, l));
+                    sss[ib] |= (uint)l << 28;
+                }
+            }
+            for (int j = 0; j < 64; j++) b[2 + j] = q3[j];
+            for (int ib = 0; ib < 8; ib++) *(uint*)(b + 66 + 4 * ib) = sss[ib];
+        }
     }
 
     /// <summary>IQ1_S: ~1.56 bpw, super-block 256.</summary>
-    public static void IQ1_S(float* x, byte* y, long k)
+    /// <summary>IQ1_S: ~1.56 bpw, super-block 256. Needs an importance matrix; the 3-arg form
+    /// falls back to uniform weights.</summary>
+    public static void IQ1_S(float* x, byte* y, long k) => Iq1SImpl(x, y, k, null);
+
+    /// <summary>IQ1_S with an explicit importance matrix.</summary>
+    public static void IQ1_S(float* x, byte* y, long k, float* quantWeights) => Iq1SImpl(x, y, k, quantWeights);
+
+    private static void Iq1SImpl(float* x, byte* y, long k, float* quantWeights)
     {
-        throw new NotImplementedException("IQ1_S quantization not yet fully ported");
+        const int QK = 256, blockSize = 32;
+        const float Delta = 0.125f;
+        var g = GgmlIqCodebooks.IQ1;
+        int n = (int)k;
+        float[] qw = quantWeights is null ? UniformWeights(n) : ToArray(quantWeights, n);
+        int nb = n / QK;
+
+        var xP = new[] { -1f + Delta, Delta, 1f + Delta };
+        var xM = new[] { -1f - Delta, -Delta, 1f - Delta };
+
+        var scales = new float[QK / blockSize];
+        var weight = new float[blockSize];
+        sbyte[] L = new sbyte[blockSize];
+        var sumx = new float[blockSize + 1];
+        var sumw = new float[blockSize + 1];
+        var pairs = new float[2 * blockSize];
+        int[] idx = new int[2 * blockSize];
+        var order = new (float v, int i)[blockSize];
+        var index = new ushort[blockSize / 8];
+        var shifts = new sbyte[QK / blockSize];
+
+        for (int ibl = 0; ibl < nb; ibl++)
+        {
+            byte* b = y + (long)ibl * Iq1SBsz;
+            var qs = new byte[32];
+            var qh = new ushort[8];
+            float maxScale = 0f;
+            float* xbl = x + ibl * QK;
+            float sumx2 = 0f;
+            for (int i = 0; i < QK; i++) sumx2 += xbl[i] * xbl[i];
+            float sigma2 = 2f * sumx2 / QK;
+
+            for (int ib = 0; ib < QK / blockSize; ib++)
+            {
+                float* xb = xbl + blockSize * ib;
+                for (int i = 0; i < blockSize; i++) weight[i] = qw[ibl * QK + blockSize * ib + i] * MathF.Sqrt(sigma2 + xb[i] * xb[i]);
+                float max = Math.Abs(xb[0]);
+                for (int i = 1; i < blockSize; i++) if (Math.Abs(xb[i]) > max) max = Math.Abs(xb[i]);
+                if (max < GroupMaxEpsIq1S)
+                {
+                    scales[ib] = 0f; shifts[ib] = 1; Array.Fill(L, (sbyte)1); continue;
+                }
+                for (int j = 0; j < blockSize; j++) { pairs[2 * j] = xb[j]; idx[2 * j] = j; }
+                for (int j = 0; j < blockSize; j++) order[j] = (xb[j], j);
+                Array.Sort(order, (a, b2) => a.v.CompareTo(b2.v));
+                sumx[0] = sumw[0] = 0f;
+                for (int j = 0; j < blockSize; j++)
+                {
+                    int i = order[j].i;
+                    sumx[j + 1] = sumx[j] + weight[i] * xb[i];
+                    sumw[j + 1] = sumw[j] + weight[i];
+                }
+                float bestScore = float.NegativeInfinity, scale = max;
+                int besti1 = -1, besti2 = -1, bestShift = 0;
+                for (int i1 = 0; i1 <= blockSize; i1++)
+                {
+                    for (int i2 = i1; i2 <= blockSize; i2++)
+                    {
+                        float sumqx = (sumx[i1] - sumx[0]) * xP[0] + (sumx[i2] - sumx[i1]) * xP[1] + (sumx[blockSize] - sumx[i2]) * xP[2];
+                        float sumq2 = (sumw[i1] - sumw[0]) * xP[0] * xP[0] + (sumw[i2] - sumw[i1]) * xP[1] * xP[1] + (sumw[blockSize] - sumw[i2]) * xP[2] * xP[2];
+                        if (sumq2 > 0f && sumqx * sumqx > bestScore * sumq2)
+                        { scale = sumqx / sumq2; bestScore = scale * sumqx; besti1 = i1; besti2 = i2; bestShift = 1; }
+                        sumqx = (sumx[i1] - sumx[0]) * xM[0] + (sumx[i2] - sumx[i1]) * xM[1] + (sumx[blockSize] - sumx[i2]) * xM[2];
+                        sumq2 = (sumw[i1] - sumw[0]) * xM[0] * xM[0] + (sumw[i2] - sumw[i1]) * xM[1] * xM[1] + (sumw[blockSize] - sumw[i2]) * xM[2] * xM[2];
+                        if (sumq2 > 0f && sumqx * sumqx > bestScore * sumq2)
+                        { scale = sumqx / sumq2; bestScore = scale * sumqx; besti1 = i1; besti2 = i2; bestShift = -1; }
+                    }
+                }
+                if (besti1 < 0 || besti2 < 0 || bestShift == 0)
+                {
+                    scales[ib] = 0f; shifts[ib] = 1; Array.Fill(L, (sbyte)1); continue;
+                }
+                for (int j = 0; j < besti1; j++) L[order[j].i] = 0;
+                for (int j = besti1; j < besti2; j++) L[order[j].i] = 1;
+                for (int j = besti2; j < blockSize; j++) L[order[j].i] = 2;
+                if (scale < 0f)
+                {
+                    for (int j = 0; j < blockSize; j++) L[j] = (sbyte)(2 - L[j]);
+                    scale = -scale; bestShift = -bestShift;
+                }
+                bool allOnGrid = true;
+                float[] xx = bestShift == 1 ? xP : xM;
+                var xorig = new float[blockSize];
+                for (int j = 0; j < blockSize; j++) xorig[j] = xb[j];
+                for (int kk = 0; kk < blockSize / 8; kk++)
+                {
+                    uint u = 0;
+                    for (int j = 0; j < 8; j++) u |= (uint)L[8 * kk + j] << (2 * j);
+                    int mi = g.Map[(int)u];
+                    int gridIndex;
+                    if (mi >= 0) gridIndex = mi;
+                    else { allOnGrid = false; gridIndex = GgmlIqCodebooks.FindNeighbourIq1(g, (int)u, xorig, weight, 8 * kk, scale, xx, L); }
+                    index[kk] = (ushort)gridIndex;
+                }
+                if (!allOnGrid)
+                {
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int kk = 0; kk < blockSize / 8; kk++)
+                    {
+                        for (int j = 0; j < 8; j++)
+                        {
+                            float w = weight[8 * kk + j];
+                            float q = xx[(g.Levels[index[kk] * g.Dim + j] - 1) / 2];
+                            sumqx += w * q * xb[8 * kk + j];
+                            sumq2 += w * q * q;
+                        }
+                    }
+                    if (sumqx > 0f && sumq2 > 0f) scale = sumqx / sumq2;
+                }
+                ushort h = 0;
+                for (int kk = 0; kk < blockSize / 8; kk++)
+                {
+                    qs[blockSize / 8 * ib + kk] = (byte)index[kk];
+                    h |= (ushort)((index[kk] >> 8) << (3 * kk));
+                }
+                qh[ib] = h;
+                scales[ib] = scale;
+                shifts[ib] = (sbyte)bestShift;
+                if (scale > maxScale) maxScale = scale;
+            }
+
+            *(ushort*)b = 0;
+            if (maxScale > 0f)
+            {
+                float d = maxScale / 15f;
+                *(ushort*)b = GgmlMath.F32ToF16(d * 1.125f); // fudge factor
+                float id = 1f / d;
+                for (int ib = 0; ib < QK / blockSize; ib++)
+                {
+                    int l = NearestInt(0.5f * (id * scales[ib] - 1f));
+                    l = Math.Max(0, Math.Min(7, l));
+                    if (shifts[ib] == -1) l |= 8;
+                    qh[ib] |= (ushort)(l << 12);
+                }
+            }
+            for (int j = 0; j < 32; j++) b[2 + j] = qs[j];
+            for (int j = 0; j < 8; j++) *(ushort*)(b + 34 + 2 * j) = qh[j];
+        }
     }
 
     // ggml quantize_row_iq4_nl_impl: (non-)linear 4-bit group quantizer shared by IQ4_NL / IQ4_XS.
@@ -1189,15 +1872,285 @@ public static unsafe class GgmlQuant
     }
 
     /// <summary>IQ3_S: ~3.4 bpw, super-block 256.</summary>
+    /// <summary>IQ3_S: ~3.4 bpw, super-block 256. Uses squared-magnitude weights (the C _ref
+    /// path passes no importance matrix).</summary>
     public static void IQ3_S(float* x, byte* y, long k)
     {
-        throw new NotImplementedException("IQ3_S quantization not yet fully ported");
+        const int QK = 256, bs = 32, kMaxQ = 8;
+        var g = GgmlIqCodebooks.IQ3S; // 3-bit, grid 512
+        int nb = (int)(k / QK);
+        int bs4 = bs / 4, bs8 = bs / 8;
+
+        var scales = new float[QK / bs];
+        var weight = new float[bs];
+        var waux = new float[bs];
+        var xval = new float[bs];
+        sbyte[] L = new sbyte[bs];
+        sbyte[] Laux = new sbyte[bs];
+        var isOnGrid = new bool[bs4];
+        var isOnGridAux = new bool[bs4];
+        var blockSigns = new byte[bs8];
+
+        for (int ibl = 0; ibl < nb; ibl++)
+        {
+            byte* b = y + (long)ibl * Iq3SBsz;
+            var qs = new byte[64];
+            var qh = new byte[8];
+            var signs = new byte[32];
+            var scalesOut = new byte[4];
+            float maxScale = 0f;
+            float* xbl = x + ibl * QK;
+            float sumx2 = 0f;
+            for (int i = 0; i < QK; i++) sumx2 += xbl[i] * xbl[i];
+            float sigma2 = 2f * sumx2 / QK;
+
+            for (int ib = 0; ib < QK / bs; ib++)
+            {
+                float* xb = xbl + bs * ib;
+                for (int i = 0; i < bs; i++) weight[i] = xb[i] * xb[i];
+                for (int i = 0; i < bs; i++) waux[i] = MathF.Sqrt(weight[i]);
+                for (int kk = 0; kk < bs8; kk++)
+                {
+                    byte s = 0;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        if (xb[8 * kk + i] >= 0f) xval[8 * kk + i] = xb[8 * kk + i];
+                        else { xval[8 * kk + i] = -xb[8 * kk + i]; s |= (byte)(1 << i); }
+                    }
+                    blockSigns[kk] = s;
+                }
+                float max = xval[0];
+                for (int i = 1; i < bs; i++) if (xval[i] > max) max = xval[i];
+                Array.Fill(L, (sbyte)0);
+                if (max == 0f) { scales[ib] = 0f; continue; }
+
+                float best = 0f;
+                float scale = max / (2 * kMaxQ - 1);
+                for (int kk = 0; kk < bs4; kk++) isOnGrid[kk] = false;
+                for (int ist = -9; ist <= 9; ist++)
+                {
+                    float id = (2 * kMaxQ - 1 + ist * 0.2f) / max;
+                    float thisScale = 1f / id;
+                    for (int kk = 0; kk < bs4; kk++)
+                    {
+                        for (int i = 0; i < 4; i++)
+                            Laux[4 * kk + i] = (sbyte)Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[4 * kk + i] - 1f))));
+                        uint u = 0;
+                        for (int i = 0; i < 4; i++) u |= (uint)Laux[4 * kk + i] << (3 * i);
+                        int mi = g.Map[(int)u];
+                        isOnGridAux[kk] = mi >= 0;
+                        if (mi < 0)
+                            GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 4 * kk, thisScale, Laux);
+                    }
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < bs; i++) { float w = weight[i], q = 2 * Laux[i] + 1; sumqx += w * xval[i] * q; sumq2 += w * q * q; }
+                    if (sumq2 > 0f && sumqx * sumqx > best * sumq2)
+                    {
+                        scale = sumqx / sumq2; best = scale * sumqx;
+                        Array.Copy(Laux, L, bs);
+                        for (int kk = 0; kk < bs4; kk++) isOnGrid[kk] = isOnGridAux[kk];
+                    }
+                }
+                int nNotOnGrid = 0;
+                for (int kk = 0; kk < bs4; kk++) if (!isOnGrid[kk]) nNotOnGrid++;
+                if (nNotOnGrid > 0 && scale > 0f)
+                {
+                    float id = 1f / scale;
+                    for (int kk = 0; kk < bs4; kk++)
+                    {
+                        uint u = 0;
+                        for (int i = 0; i < 4; i++)
+                            u |= (uint)Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[4 * kk + i] - 1f)))) << (3 * i);
+                        int mi = g.Map[(int)u];
+                        int gridIndex = mi >= 0 ? mi : GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 4 * kk, scale, L);
+                        for (int i = 0; i < 4; i++) L[4 * kk + i] = (sbyte)((g.Levels[gridIndex * g.Dim + i] - 1) / 2);
+                    }
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < bs; i++) { float w = weight[i], q = 2 * L[i] + 1; sumqx += w * xval[i] * q; sumq2 += w * q * q; }
+                    if (sumq2 > 0f) scale = sumqx / sumq2;
+                }
+                if (scale < 0f)
+                {
+                    scale = -scale;
+                    for (int kk = 0; kk < bs8; kk++) blockSigns[kk] = (byte)~blockSigns[kk];
+                }
+                for (int kk = 0; kk < bs4; kk++)
+                {
+                    uint u = 0;
+                    for (int i = 0; i < 4; i++) u |= (uint)L[4 * kk + i] << (3 * i);
+                    int gridIndex = g.Map[(int)u];
+                    qs[bs4 * ib + kk] = (byte)gridIndex;
+                    qh[(bs4 * ib + kk) / 8] |= (byte)((gridIndex >> 8) << ((bs4 * ib + kk) % 8));
+                }
+                for (int kk = 0; kk < bs8; kk++) signs[bs8 * ib + kk] = blockSigns[kk];
+                scales[ib] = scale;
+                if (scale > maxScale) maxScale = scale;
+            }
+
+            *(ushort*)b = 0;
+            if (maxScale > 0f)
+            {
+                float d = maxScale / 31f;
+                *(ushort*)b = GgmlMath.F32ToF16(d * 1.033f);
+                float id = 1f / d;
+                for (int ib = 0; ib < QK / bs; ib += 2)
+                {
+                    int l1 = NearestInt(0.5f * (id * scales[ib] - 1f)); l1 = Math.Max(0, Math.Min(15, l1));
+                    int l2 = NearestInt(0.5f * (id * scales[ib + 1] - 1f)); l2 = Math.Max(0, Math.Min(15, l2));
+                    scalesOut[ib / 2] = (byte)(l1 | (l2 << 4));
+                }
+            }
+            for (int j = 0; j < 64; j++) b[2 + j] = qs[j];
+            for (int j = 0; j < 8; j++) b[66 + j] = qh[j];
+            for (int j = 0; j < 32; j++) b[74 + j] = signs[j];
+            for (int j = 0; j < 4; j++) b[106 + j] = scalesOut[j];
+        }
     }
 
     /// <summary>IQ2_S: ~2.56 bpw, super-block 256.</summary>
+    /// <summary>IQ2_S: ~2.56 bpw, super-block 256. Uses the 0.25*sigma2 + x^2 weight
+    /// (the C _ref path passes no importance matrix).</summary>
     public static void IQ2_S(float* x, byte* y, long k)
     {
-        throw new NotImplementedException("IQ2_S quantization not yet fully ported");
+        const int QK = 256, kMaxQ = 3;
+        var g = GgmlIqCodebooks.IQ2S; // 2-bit, grid 1024
+        int nb = (int)(k / QK);
+
+        var scales = new float[QK / 16];
+        var weight = new float[16];
+        var waux = new float[16];
+        var xval = new float[16];
+        sbyte[] L = new sbyte[16];
+        sbyte[] Laux = new sbyte[16];
+        sbyte[] LauxPrev = new sbyte[16];
+        var isOnGrid = new bool[2];
+        var isOnGridAux = new bool[2];
+        var isOnGridPrev = new bool[2];
+        var blockSigns = new byte[2];
+
+        for (int ibl = 0; ibl < nb; ibl++)
+        {
+            byte* b = y + (long)ibl * Iq2SBsz;
+            var qs = new byte[64];
+            var qh = new byte[8];
+            var scalesOut = new byte[8];
+            float maxScale = 0f;
+            float* xbl = x + ibl * QK;
+            float sumx2 = 0f;
+            for (int i = 0; i < QK; i++) sumx2 += xbl[i] * xbl[i];
+            float sigma2 = 2f * sumx2 / QK;
+
+            for (int ib = 0; ib < QK / 16; ib++)
+            {
+                float* xb = xbl + 16 * ib;
+                for (int i = 0; i < 16; i++) weight[i] = 0.25f * sigma2 + xb[i] * xb[i];
+                for (int i = 0; i < 16; i++) waux[i] = MathF.Sqrt(weight[i]);
+                for (int kk = 0; kk < 2; kk++)
+                {
+                    byte s = 0;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        if (xb[8 * kk + i] >= 0f) xval[8 * kk + i] = xb[8 * kk + i];
+                        else { xval[8 * kk + i] = -xb[8 * kk + i]; s |= (byte)(1 << i); }
+                    }
+                    blockSigns[kk] = s;
+                }
+                float max = xval[0];
+                for (int i = 1; i < 16; i++) if (xval[i] > max) max = xval[i];
+                Array.Fill(L, (sbyte)0);
+                if (max < GroupMaxEpsIq2S) { scales[ib] = 0f; continue; }
+
+                float best = 0f;
+                float scale = max / (2 * kMaxQ - 1);
+                isOnGrid[0] = isOnGrid[1] = true;
+                for (int ist = -9; ist <= 9; ist++)
+                {
+                    float id = (2 * kMaxQ - 1 + ist * 0.1f) / max;
+                    float thisScale = 1f / id;
+                    for (int kk = 0; kk < 2; kk++)
+                    {
+                        for (int i = 0; i < 8; i++)
+                            Laux[8 * kk + i] = (sbyte)Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[8 * kk + i] - 1f))));
+                        uint u = 0;
+                        for (int i = 0; i < 8; i++) u |= (uint)Laux[8 * kk + i] << (2 * i);
+                        int mi = g.Map[(int)u];
+                        isOnGridAux[kk] = mi >= 0;
+                        if (mi < 0)
+                            GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 8 * kk, thisScale, Laux);
+                    }
+                    if (ist > -9 && MemoryEqual(Laux, LauxPrev, 16)
+                        && isOnGridAux[0] == isOnGridPrev[0] && isOnGridAux[1] == isOnGridPrev[1]) continue;
+                    Array.Copy(Laux, LauxPrev, 16);
+                    isOnGridPrev[0] = isOnGridAux[0]; isOnGridPrev[1] = isOnGridAux[1];
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < 16; i++) { float w = weight[i], q = 2 * Laux[i] + 1; sumqx += w * xval[i] * q; sumq2 += w * q * q; }
+                    if (sumq2 > 0f && sumqx * sumqx > best * sumq2)
+                    {
+                        scale = sumqx / sumq2; best = scale * sumqx;
+                        Array.Copy(Laux, L, 16);
+                        isOnGrid[0] = isOnGridAux[0]; isOnGrid[1] = isOnGridAux[1];
+                    }
+                }
+                int nNotOnGrid = 0;
+                for (int kk = 0; kk < 2; kk++) if (!isOnGrid[kk]) nNotOnGrid++;
+                if (nNotOnGrid > 0 && scale > 0f)
+                {
+                    float id = 1f / scale;
+                    for (int kk = 0; kk < 2; kk++)
+                    {
+                        if (isOnGrid[kk]) continue;
+                        uint u = 0;
+                        for (int i = 0; i < 8; i++)
+                        {
+                            int l = Math.Max(0, Math.Min(kMaxQ - 1, NearestInt(0.5f * (id * xval[8 * kk + i] - 1f))));
+                            u |= (uint)l << (2 * i);
+                            L[8 * kk + i] = (sbyte)l;
+                        }
+                        int mi = g.Map[(int)u];
+                        if (mi < 0)
+                            GgmlIqCodebooks.FindNeighbour(g, (int)u, xval, waux, 8 * kk, scale, L);
+                    }
+                    float sumqx = 0f, sumq2 = 0f;
+                    for (int i = 0; i < 16; i++) { float w = weight[i], q = 2 * L[i] + 1; sumqx += w * xval[i] * q; sumq2 += w * q * q; }
+                    if (sumq2 > 0f) scale = sumqx / sumq2;
+                }
+                if (scale < 0f)
+                {
+                    scale = -scale;
+                    for (int kk = 0; kk < 2; kk++) blockSigns[kk] = (byte)~blockSigns[kk];
+                }
+                for (int kk = 0; kk < 2; kk++)
+                {
+                    uint u = 0;
+                    for (int i = 0; i < 8; i++) u |= (uint)L[8 * kk + i] << (2 * i);
+                    int gridIndex = g.Map[(int)u];
+                    int i8 = 2 * ib + kk;
+                    qs[i8] = (byte)gridIndex;
+                    qh[i8 / 4] |= (byte)((gridIndex >> 8) << (2 * (i8 % 4)));
+                    qs[QK / 8 + i8] = blockSigns[kk];
+                }
+                scales[ib] = scale;
+                if (scale > maxScale) maxScale = scale;
+            }
+
+            *(ushort*)b = 0;
+            if (maxScale > 0f)
+            {
+                float d = maxScale / 31f;
+                *(ushort*)b = GgmlMath.F32ToF16(d * 0.9875f);
+                float id = 1f / d;
+                for (int ib = 0; ib < QK / 16; ib++)
+                {
+                    int l = NearestInt(0.5f * (id * scales[ib] - 1f));
+                    l = Math.Max(0, Math.Min(15, l));
+                    if (ib % 2 == 0) scalesOut[ib / 2] = (byte)l;
+                    else scalesOut[ib / 2] |= (byte)(l << 4);
+                }
+            }
+            for (int j = 0; j < 64; j++) b[2 + j] = qs[j];
+            for (int j = 0; j < 8; j++) b[66 + j] = qh[j];
+            for (int j = 0; j < 8; j++) b[74 + j] = scalesOut[j];
+        }
     }
 
     /// <summary>IQ4_XS: ~4 bpw, super-block 256, 136 bytes/block.</summary>
@@ -1217,9 +2170,181 @@ public static unsafe class GgmlQuant
     }
 
     /// <summary>IQ1_M: ~1.75 bpw, super-block 256.</summary>
+    /// <summary>IQ1_M: ~1.75 bpw, super-block 256. Uses squared-magnitude weights (the C _ref
+    /// path passes no importance matrix).</summary>
     public static void IQ1_M(float* x, byte* y, long k)
     {
-        throw new NotImplementedException("IQ1_M quantization not yet fully ported");
+        const int QK = 256, blockSize = 16;
+        const float Delta = 0.125f;
+        var g = GgmlIqCodebooks.IQ1;
+        int nb = (int)(k / QK);
+        var xP = new[] { -1f + Delta, Delta, 1f + Delta };
+        var xM = new[] { -1f - Delta, -Delta, 1f - Delta };
+        var masks = new byte[] { 0x00, 0x80, 0x08, 0x88 };
+
+        var scales = new float[QK / blockSize];
+        var weight = new float[blockSize];
+        sbyte[] L = new sbyte[blockSize];
+        var index = new ushort[blockSize / 8];
+        var shifts = new sbyte[QK / blockSize];
+
+        var order = new (float v, int i)[blockSize];
+        var px = new float[2][] { new float[blockSize + 1], new float[blockSize + 1] };
+        var pw = new float[2][] { new float[blockSize + 1], new float[blockSize + 1] };
+        var sumqx = new float[4];
+        var sumq2 = new float[4];
+
+        for (int ibl = 0; ibl < nb; ibl++)
+        {
+            byte* b = y + (long)ibl * Iq1MBsz;
+            var qs = new byte[32];
+            var qh = new byte[16];
+            var sc = new ushort[4];
+            float maxScale = 0f;
+            float* xbl = x + ibl * QK;
+            float sumx2 = 0f;
+            for (int i = 0; i < QK; i++) sumx2 += xbl[i] * xbl[i];
+            float sigma2 = 2f * sumx2 / QK;
+
+            for (int ib = 0; ib < QK / blockSize; ib++)
+            {
+                float* xb = xbl + blockSize * ib;
+                for (int i = 0; i < blockSize; i++) weight[i] = xb[i] * xb[i];
+                float max = Math.Abs(xb[0]);
+                for (int i = 1; i < blockSize; i++) if (Math.Abs(xb[i]) > max) max = Math.Abs(xb[i]);
+                if (max < GroupMaxEpsIq1M)
+                {
+                    scales[ib] = 0f; shifts[ib] = 0; Array.Fill(L, (sbyte)1); continue;
+                }
+                for (int j = 0; j < blockSize; j++) order[j] = (xb[j], j);
+                Array.Sort(order, (a, b2) => a.v.CompareTo(b2.v));
+                int besti1 = -1, besti2 = -1, bestK = -1;
+                float bestScore = float.NegativeInfinity, scale = max;
+                for (int h = 0; h < 2; h++) { px[h][0] = 0f; pw[h][0] = 0f; }
+                for (int j = 0; j < blockSize; j++)
+                {
+                    int i = order[j].i;
+                    int hh = i < blockSize / 2 ? 0 : 1;
+                    px[hh][j + 1] = px[hh][j] + weight[i] * xb[i];
+                    px[1 - hh][j + 1] = px[1 - hh][j];
+                    pw[hh][j + 1] = pw[hh][j] + weight[i];
+                    pw[1 - hh][j + 1] = pw[1 - hh][j];
+                }
+                float txs0 = px[0][blockSize], txs1 = px[1][blockSize];
+                float tws0 = pw[0][blockSize], tws1 = pw[1][blockSize];
+                float p2 = xP[2], m2 = xM[2];
+                float cp1 = xP[0] * xP[0] - xP[1] * xP[1];
+                float cp2 = xP[1] * xP[1] - xP[2] * xP[2];
+                float cm1 = xM[0] * xM[0] - xM[1] * xM[1];
+                float cm2 = xM[1] * xM[1] - xM[2] * xM[2];
+                for (int i1 = 0; i1 <= blockSize; i1++)
+                    for (int i2 = i1; i2 <= blockSize; i2++)
+                    {
+                        float sx0 = px[0][i1] + px[0][i2];
+                        float sx1 = px[1][i1] + px[1][i2];
+                        float qxp0 = txs0 * p2 - sx0, qxm0 = txs0 * m2 - sx0;
+                        float qxp1 = txs1 * p2 - sx1, qxm1 = txs1 * m2 - sx1;
+                        float q2p0 = tws0 * p2 * p2 + pw[0][i1] * cp1 + pw[0][i2] * cp2;
+                        float q2m0 = tws0 * m2 * m2 + pw[0][i1] * cm1 + pw[0][i2] * cm2;
+                        float q2p1 = tws1 * p2 * p2 + pw[1][i1] * cp1 + pw[1][i2] * cp2;
+                        float q2m1 = tws1 * m2 * m2 + pw[1][i1] * cm1 + pw[1][i2] * cm2;
+                        sumqx[0] = qxp0 + qxp1; sumqx[1] = qxp0 + qxm1; sumqx[2] = qxm0 + qxp1; sumqx[3] = qxm0 + qxm1;
+                        sumq2[0] = q2p0 + q2p1; sumq2[1] = q2p0 + q2m1; sumq2[2] = q2m0 + q2p1; sumq2[3] = q2m0 + q2m1;
+                        for (int kk = 0; kk < 4; kk++)
+                            if (sumq2[kk] > 0f && sumqx[kk] * sumqx[kk] > bestScore * sumq2[kk])
+                            {
+                                scale = sumqx[kk] / sumq2[kk]; bestScore = scale * sumqx[kk];
+                                besti1 = i1; besti2 = i2; bestK = kk;
+                            }
+                    }
+                if (besti1 < 0 || besti2 < 0 || bestK < 0)
+                {
+                    scales[ib] = 0f; shifts[ib] = 0; Array.Fill(L, (sbyte)1); continue;
+                }
+                for (int j = 0; j < besti1; j++) L[order[j].i] = 0;
+                for (int j = besti1; j < besti2; j++) L[order[j].i] = 1;
+                for (int j = besti2; j < blockSize; j++) L[order[j].i] = 2;
+                if (scale < 0f)
+                {
+                    for (int j = 0; j < blockSize; j++) L[j] = (sbyte)(2 - L[j]);
+                    scale = -scale;
+                    bestK = bestK == 0 ? 3 : bestK == 1 ? 2 : bestK == 2 ? 1 : 0;
+                }
+                bool allOnGrid = true;
+                var xorig = new float[blockSize];
+                for (int j = 0; j < blockSize; j++) xorig[j] = xb[j];
+                for (int kk = 0; kk < blockSize / 8; kk++)
+                {
+                    float[] xx = kk == 0 ? (bestK < 2 ? xP : xM) : (bestK % 2 == 0 ? xP : xM);
+                    uint u = 0;
+                    for (int j = 0; j < 8; j++) u |= (uint)L[8 * kk + j] << (2 * j);
+                    int mi = g.Map[(int)u];
+                    int gridIndex;
+                    if (mi >= 0) gridIndex = mi;
+                    else { allOnGrid = false; gridIndex = GgmlIqCodebooks.FindNeighbourIq1(g, (int)u, xorig, weight, 8 * kk, scale, xx, L); }
+                    index[kk] = (ushort)gridIndex;
+                }
+                if (!allOnGrid)
+                {
+                    float sumqxf = 0f, sumq2f = 0f;
+                    for (int kk = 0; kk < blockSize / 8; kk++)
+                    {
+                        float[] xx = kk == 0 ? (bestK < 2 ? xP : xM) : (bestK % 2 == 0 ? xP : xM);
+                        for (int j = 0; j < 8; j++)
+                        {
+                            float w = weight[8 * kk + j];
+                            float q = xx[(g.Levels[index[kk] * g.Dim + j] - 1) / 2];
+                            sumqxf += w * q * xb[8 * kk + j];
+                            sumq2f += w * q * q;
+                        }
+                    }
+                    if (sumqxf > 0f && sumq2f > 0f) scale = sumqxf / sumq2f;
+                }
+                qs[2 * ib + 0] = (byte)index[0];
+                qs[2 * ib + 1] = (byte)index[1];
+                qh[ib] = (byte)((index[0] >> 8) | ((index[1] >> 8) << 4));
+                scales[ib] = scale;
+                shifts[ib] = (sbyte)bestK;
+                if (scale > maxScale) maxScale = scale;
+            }
+
+            if (maxScale > 0f)
+            {
+                float d = maxScale / 15f;
+                float id = 1f / d;
+                float sumqxf = 0f, sumq2f = 0f;
+                for (int ib = 0; ib < QK / blockSize; ib++)
+                {
+                    int l = NearestInt(0.5f * (id * scales[ib] - 1f));
+                    l = Math.Max(0, Math.Min(7, l));
+                    sc[ib / 4] |= (ushort)(l << (3 * (ib % 4)));
+                    qh[ib] |= masks[shifts[ib]];
+                    float* xb = xbl + blockSize * ib;
+                    for (int i = 0; i < blockSize; i++) weight[i] = xb[i] * xb[i];
+                    for (int kk = 0; kk < blockSize / 8; kk++)
+                    {
+                        float[] xx = kk == 0 ? (shifts[ib] < 2 ? xP : xM) : (shifts[ib] % 2 == 0 ? xP : xM);
+                        int idxk = qs[2 * ib + kk] + ((qh[ib] << (8 - 4 * kk)) & 0x700);
+                        for (int j = 0; j < 8; j++)
+                        {
+                            float w = weight[8 * kk + j];
+                            float q = xx[(g.Levels[idxk * g.Dim + j] - 1) / 2] * (2 * l + 1);
+                            sumqxf += w * q * xb[8 * kk + j];
+                            sumq2f += w * q * q;
+                        }
+                    }
+                }
+                if (sumq2f > 0f) d = sumqxf / sumq2f;
+                ushort s16 = GgmlMath.F32ToF16(d * 1.1125f); // fudge factor
+                sc[0] |= (ushort)((s16 & 0x000f) << 12);
+                sc[1] |= (ushort)((s16 & 0x00f0) << 8);
+                sc[2] |= (ushort)((s16 & 0x0f00) << 4);
+                sc[3] |= (ushort)((s16 & 0xf000) << 0);
+            }
+            for (int j = 0; j < 32; j++) b[j] = qs[j];
+            for (int j = 0; j < 16; j++) b[32 + j] = qh[j];
+            for (int j = 0; j < 4; j++) *(ushort*)(b + 48 + 2 * j) = sc[j];
+        }
     }
 
     // ---- MXFP4 / NVFP4 ---------------------------------------------------------

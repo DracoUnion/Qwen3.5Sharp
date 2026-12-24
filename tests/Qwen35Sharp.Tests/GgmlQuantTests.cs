@@ -37,6 +37,16 @@ public sealed unsafe class GgmlQuantTests
         new("iq4_xs", GgmlQuant.IQ4_XS, GgmlDequant.IQ4_XS, 256, 136, new double[] { -1.02319336, -0.837890625, -0.668701172, -0.523681641, -0.281982422, -0.177246094, 0.00805664062, 0.201416016 }),
         new("mxfp4",  GgmlQuant.MXFP4,  GgmlDequant.MXFP4,  32,  17,  new double[] { -1, -0.75, -0.75, -0.5, -0.375, -0.125, 0, 0.125 }),
         new("nvfp4",  GgmlQuant.NVFP4,  GgmlDequant.NVFP4,  64,  36,  new double[] { -1.03125, -0.6875, -0.6875, -0.515625, -0.34375, -0.171875, 0, 0.171875 }),
+        // Grid/IQ codebook quantizers (runtime-built kgrid + neighbour search, see GgmlIqCodebooks).
+        // IQ2_XXS / IQ2_XS / IQ1_S use a uniform (all-ones) importance matrix on both the C
+        // reference and the C# no-arg kernel; the rest use the NULL-weight fallback path.
+        new("iq2_xxs", GgmlQuant.IQ2_XXS, GgmlDequant.IQ2_XXS, 256, 66,  new double[] { -1.17081928, -0.680708885, -0.680708885, -0.680708885, -0.217826843, -0.217826843, 0.217826843, 0.680708885 }),
+        new("iq2_xs",  GgmlQuant.IQ2_XS,  GgmlDequant.IQ2_XS,  256, 74,  new double[] { -1.02134514, -1.02134514, -0.593805313, -0.1900177, -0.593805313, -0.1900177, 0.1900177, 0.1900177 }),
+        new("iq2_s",   GgmlQuant.IQ2_S,   GgmlDequant.IQ2_S,   256, 82,  new double[] { -0.873613358, -0.873613358, -0.873613358, -0.873613358, -0.279556274, -0.279556274, 0.279556274, 0.279556274 }),
+        new("iq3_xxs", GgmlQuant.IQ3_XXS, GgmlDequant.IQ3_XXS, 256, 98,  new double[] { -0.99707222, -0.815786362, -0.634500504, -0.815786362, -0.453214645, -0.271928787, 0.0906429291, 0.271928787 }),
+        new("iq3_s",   GgmlQuant.IQ3_S,   GgmlDequant.IQ3_S,   256, 110, new double[] { -0.953432083, -0.953432083, -0.606729507, -0.606729507, -0.43337822, -0.260026932, 0.0866756439, 0.0866756439 }),
+        new("iq1_s",   GgmlQuant.IQ1_S,   GgmlDequant.IQ1_S,   256, 50,  new double[] { -1.01657867, -1.01657867, -1.01657867, -0.112953186, -0.112953186, -0.112953186, -0.112953186, -0.112953186 }),
+        new("iq1_m",   GgmlQuant.IQ1_M,   GgmlDequant.IQ1_M,   256, 56,  new double[] { -0.982795715, -0.982795715, -0.982795715, -0.109199524, -0.109199524, -0.109199524, -0.109199524, -0.109199524 }),
     };
 
     [Theory]
